@@ -9,6 +9,7 @@ using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using EcommerceAPI.Services;
 
 namespace EcommerceAPI.Controllers
 {
@@ -21,17 +22,20 @@ namespace EcommerceAPI.Controllers
         private readonly IConfiguration _configuration;
         private readonly IHttpClientFactory _httpClientFactory;
         private readonly ILogger<OrdersController> _logger;
+        private readonly OrderConfirmationEmailService _orderConfirmationEmailService;
 
         public OrdersController(
             EcommerceStoreDbContext context,
             IConfiguration configuration,
             IHttpClientFactory httpClientFactory,
-            ILogger<OrdersController> logger)
+            ILogger<OrdersController> logger,
+            OrderConfirmationEmailService orderConfirmationEmailService)
         {
             _context = context;
             _configuration = configuration;
             _httpClientFactory = httpClientFactory;
             _logger = logger;
+            _orderConfirmationEmailService = orderConfirmationEmailService;
         }
 
         [HttpGet]
@@ -127,73 +131,73 @@ namespace EcommerceAPI.Controllers
             };
         }
 
-       [HttpPut("{id:int}/status")]
-public async Task<IActionResult> UpdateStatus(int id, [FromBody] UpdateStatusRequest request)
-{
-    var userId = GetUserId();
-    if (userId == null) return Unauthorized(new { message = "Invalid authorization token." });
+        [HttpPut("{id:int}/status")]
+        public async Task<IActionResult> UpdateStatus(int id, [FromBody] UpdateStatusRequest request)
+        {
+            var userId = GetUserId();
+            if (userId == null) return Unauthorized(new { message = "Invalid authorization token." });
 
-    if (string.IsNullOrWhiteSpace(request?.OrderStatus))
-    {
-        return BadRequest(new { message = "Order status cannot be empty." });
-    }
+            if (string.IsNullOrWhiteSpace(request?.OrderStatus))
+            {
+                return BadRequest(new { message = "Order status cannot be empty." });
+            }
 
-    var order = await _context.Orders.FirstOrDefaultAsync(o => o.OrderId == id);
-    if (order == null) return NotFound(new { message = $"Order #{id} not found." });
+            var order = await _context.Orders.FirstOrDefaultAsync(o => o.OrderId == id);
+            if (order == null) return NotFound(new { message = $"Order #{id} not found." });
 
-    // Allow status updates for admins or order owners
-    bool isAdmin = User.IsInRole("Admin") || User.HasClaim(c => c.Type == ClaimTypes.Role && c.Value == "Admin");
-    if (!isAdmin && order.UserId != userId.Value)
-    {
-        return StatusCode(403, new { message = "You do not have permission to modify this order." });
-    }
+            // Allow status updates for admins or order owners
+            bool isAdmin = User.IsInRole("Admin") || User.HasClaim(c => c.Type == ClaimTypes.Role && c.Value == "Admin");
+            if (!isAdmin && order.UserId != userId.Value)
+            {
+                return StatusCode(403, new { message = "You do not have permission to modify this order." });
+            }
 
-    order.OrderStatus = request.OrderStatus.Trim();
-    
-    try 
-    {
-        await _context.SaveChangesAsync();
-        return Ok(new { message = "Order status updated successfully." });
-    }
-    catch (DbUpdateException ex)
-    {
-        return StatusCode(500, new { message = "Database save failed: " + ex.InnerException?.Message ?? ex.Message });
-    }
-}
+            order.OrderStatus = request.OrderStatus.Trim();
 
-[HttpPut("{id:int}/rate")]
-public async Task<IActionResult> RateOrder(int id, [FromBody] RateOrderRequest request)
-{
-    var userId = GetUserId();
-    if (userId == null) return Unauthorized(new { message = "Invalid authorization token." });
+            try
+            {
+                await _context.SaveChangesAsync();
+                return Ok(new { message = "Order status updated successfully." });
+            }
+            catch (DbUpdateException ex)
+            {
+                return StatusCode(500, new { message = "Database save failed: " + ex.InnerException?.Message ?? ex.Message });
+            }
+        }
 
-    var order = await _context.Orders.FirstOrDefaultAsync(o => o.OrderId == id);
-    if (order == null) return NotFound(new { message = $"Order #{id} not found." });
+        [HttpPut("{id:int}/rate")]
+        public async Task<IActionResult> RateOrder(int id, [FromBody] RateOrderRequest request)
+        {
+            var userId = GetUserId();
+            if (userId == null) return Unauthorized(new { message = "Invalid authorization token." });
 
-    // Allow rating if the user owns the order OR if the user is an Admin
-    bool isAdmin = User.IsInRole("Admin") || User.HasClaim(c => c.Type == ClaimTypes.Role && c.Value == "Admin");
-    if (!isAdmin && order.UserId != userId.Value)
-    {
-        return StatusCode(403, new { message = "You can only rate your own orders." });
-    }
+            var order = await _context.Orders.FirstOrDefaultAsync(o => o.OrderId == id);
+            if (order == null) return NotFound(new { message = $"Order #{id} not found." });
 
-    if (request == null || request.Rating < 1 || request.Rating > 5)
-    {
-        return BadRequest(new { message = "Please select a star rating between 1 and 5." });
-    }
+            // Allow rating if the user owns the order OR if the user is an Admin
+            bool isAdmin = User.IsInRole("Admin") || User.HasClaim(c => c.Type == ClaimTypes.Role && c.Value == "Admin");
+            if (!isAdmin && order.UserId != userId.Value)
+            {
+                return StatusCode(403, new { message = "You can only rate your own orders." });
+            }
 
-    order.Rating = request.Rating;
+            if (request == null || request.Rating < 1 || request.Rating > 5)
+            {
+                return BadRequest(new { message = "Please select a star rating between 1 and 5." });
+            }
 
-    try 
-    {
-        await _context.SaveChangesAsync();
-        return Ok(new { message = "Rating submitted successfully." });
-    }
-    catch (DbUpdateException ex)
-    {
-        return StatusCode(500, new { message = "Database save failed: " + (ex.InnerException?.Message ?? ex.Message) });
-    }
-}
+            order.Rating = request.Rating;
+
+            try
+            {
+                await _context.SaveChangesAsync();
+                return Ok(new { message = "Rating submitted successfully." });
+            }
+            catch (DbUpdateException ex)
+            {
+                return StatusCode(500, new { message = "Database save failed: " + (ex.InnerException?.Message ?? ex.Message) });
+            }
+        }
 
         [HttpPost]
         public async Task<ActionResult> CreateOrder([FromBody] CreateOrderRequest request)
@@ -373,119 +377,168 @@ public async Task<IActionResult> RateOrder(int id, [FromBody] RateOrderRequest r
                 return BadRequest(new { message = "Shipping address is required." });
             }
 
-            await using var transaction = await _context.Database.BeginTransactionAsync();
+            Order? createdOrder = null;
+            Invoice? createdInvoice = null;
+            Transaction? createdPaymentTransaction = null;
+            OrderConfirmationEmail? confirmationEmail = null;
 
-            try
+            await using (var transaction = await _context.Database.BeginTransactionAsync())
             {
-                var cartItems = await GetCartItemsAsync(userId, request.CartItemIds);
-
-                if (cartItems.Count == 0)
+                try
                 {
-                    return BadRequest(new { message = "Your cart is empty or contains no valid available items." });
-                }
+                    var cartItems = await GetCartItemsAsync(userId, request.CartItemIds);
 
-                if (!HasExactCartSelection(request.CartItemIds, cartItems) || !HasAvailableStock(cartItems))
-                {
-                    return BadRequest(new { message = "Your cart changed or one or more products no longer have enough stock." });
-                }
-
-                // 1. Create the Order
-                var order = new Order
-                {
-                    UserId = userId,
-                    ShippingAddress = request.ShippingAddress.Trim(),
-                    TotalAmount = GetCheckoutTotal(cartItems),
-                    OrderStatus = "Pending",
-                    OrderItems = cartItems.Select(item => new OrderItem
+                    if (cartItems.Count == 0)
                     {
-                        ProductId = item.ProductId,
-                        UnitPrice = GetSellingPrice(item.Product) + (item.Product.PlatformFee ?? 0m),
-                        Quantity = item.Quantity
-                    }).ToList()
-                };
+                        return BadRequest(new { message = "Your cart is empty or contains no valid available items." });
+                    }
 
-                // 2. Deduct Stock Quantities for checked-out items only
-                foreach (var cartItem in cartItems)
-                {
-                    cartItem.Product.StockQuantity -= cartItem.Quantity;
+                    if (!HasExactCartSelection(request.CartItemIds, cartItems) || !HasAvailableStock(cartItems))
+                    {
+                        return BadRequest(new { message = "Your cart changed or one or more products no longer have enough stock." });
+                    }
+
+                    // 1. Create the Order
+                    var order = new Order
+                    {
+                        UserId = userId,
+                        ShippingAddress = request.ShippingAddress.Trim(),
+                        TotalAmount = GetCheckoutTotal(cartItems),
+                        OrderStatus = "Pending",
+                        OrderItems = cartItems.Select(item => new OrderItem
+                        {
+                            ProductId = item.ProductId,
+                            UnitPrice = GetSellingPrice(item.Product) + (item.Product.PlatformFee ?? 0m),
+                            Quantity = item.Quantity
+                        }).ToList()
+                    };
+
+                    // 2. Deduct Stock Quantities for checked-out items only
+                    foreach (var cartItem in cartItems)
+                    {
+                        cartItem.Product.StockQuantity -= cartItem.Quantity;
+                    }
+
+                    _context.Orders.Add(order);
+
+                    // Remove ONLY the processed cart items, leaving sold-out items in the cart
+                    _context.CartItems.RemoveRange(cartItems);
+                    await _context.SaveChangesAsync();
+
+                    // 3. Create Transaction with payment details & EMI fields
+                    string provider = string.IsNullOrWhiteSpace(request.PaymentProvider)
+                        ? "Credit / Debit Card"
+                        : request.PaymentProvider;
+
+                    string randomTenDigits = Random.Shared.NextInt64(1000000000L, 10000000000L).ToString();
+
+                    var paymentTransaction = new Transaction
+                    {
+                        OrderId = order.OrderId,
+                        PaymentProvider = provider,
+                        TransactionReference = paymentReference ?? $"TXN{randomTenDigits}",
+                        Amount = order.TotalAmount,
+                        Status = provider.Equals("Cash on Delivery", StringComparison.OrdinalIgnoreCase) ? "Pending" : "Completed",
+                        ProcessedAt = DateTime.UtcNow,
+                        VendorName = request.VendorName,
+                        EmiTenure = request.EmiTenure,
+                        EmiAmount = request.EmiAmount,
+                        EmiDateOn = request.EmiDateOn
+                    };
+
+                    _context.Transactions.Add(paymentTransaction);
+
+                    // 4. Create Invoice
+                    var invoice = new Invoice
+                    {
+                        OrderId = order.OrderId,
+                        InvoiceNumber = $"INV-{order.OrderId:D8}",
+                        InvoiceDate = DateTime.UtcNow
+                    };
+
+                    _context.Invoices.Add(invoice);
+
+                    await _context.SaveChangesAsync();
+
+                    confirmationEmail = new OrderConfirmationEmail(
+                        User.FindFirstValue(ClaimTypes.Email) ?? string.Empty,
+                        order.OrderId,
+                        invoice.InvoiceNumber,
+                        order.CreatedAt,
+                        order.OrderStatus,
+                        order.TotalAmount,
+                        cartItems.Select(item => new OrderConfirmationEmailItem(
+                            item.Product.Name,
+                            GetEmailImageUrl(item.Product.ImageUrl),
+                            item.Product.Price,
+                            GetSellingPrice(item.Product),
+                            item.Product.PlatformFee ?? 0m,
+                            item.Quantity,
+                            (GetSellingPrice(item.Product) + (item.Product.PlatformFee ?? 0m)) * item.Quantity
+                        )).ToList());
+
+                    await transaction.CommitAsync();
+                    createdOrder = order;
+                    createdInvoice = invoice;
+                    createdPaymentTransaction = paymentTransaction;
                 }
-
-                _context.Orders.Add(order);
-
-                // Remove ONLY the processed cart items, leaving sold-out items in the cart
-                _context.CartItems.RemoveRange(cartItems);
-                await _context.SaveChangesAsync();
-
-                // 3. Create Transaction with payment details & EMI fields
-                string provider = string.IsNullOrWhiteSpace(request.PaymentProvider)
-                    ? "Credit / Debit Card"
-                    : request.PaymentProvider;
-
-                string randomTenDigits = Random.Shared.NextInt64(1000000000L, 10000000000L).ToString();
-
-                var paymentTransaction = new Transaction
+                catch (Exception exception)
                 {
-                    OrderId = order.OrderId,
-                    PaymentProvider = provider,
-                    TransactionReference = paymentReference ?? $"TXN{randomTenDigits}",
-                    Amount = order.TotalAmount,
-                    Status = provider.Equals("Cash on Delivery", StringComparison.OrdinalIgnoreCase) ? "Pending" : "Completed",
-                    ProcessedAt = DateTime.UtcNow,
-                    VendorName = request.VendorName,
-                    EmiTenure = request.EmiTenure,
-                    EmiAmount = request.EmiAmount,
-                    EmiDateOn = request.EmiDateOn
-                };
-
-                _context.Transactions.Add(paymentTransaction);
-
-                // 4. Create Invoice
-                var invoice = new Invoice
-                {
-                    OrderId = order.OrderId,
-                    InvoiceNumber = $"INV-{order.OrderId:D8}",
-                    InvoiceDate = DateTime.UtcNow
-                };
-
-                _context.Invoices.Add(invoice);
-
-                await _context.SaveChangesAsync();
-                await transaction.CommitAsync();
-
-                return Ok(new
-                {
-                    orderId = order.OrderId,
-                    invoiceId = invoice.InvoiceId,
-                    invoiceNumber = invoice.InvoiceNumber,
-                    invoiceUrl = $"/api/Invoices/generate/{order.OrderId}",
-                    transaction = new
-                    {
-                        paymentTransaction.TransactionId,
-                        paymentTransaction.PaymentProvider,
-                        paymentTransaction.TransactionReference,
-                        paymentTransaction.Amount,
-                        paymentTransaction.Status,
-                        paymentTransaction.ProcessedAt,
-                        paymentTransaction.VendorName,
-                        paymentTransaction.EmiTenure,
-                        paymentTransaction.EmiAmount,
-                        paymentTransaction.EmiDateOn
-                    },
-                    message = "Order placed successfully.",
-                    orderItems = order.OrderItems.Select(item => new
-                    {
-                        item.OrderItemId,
-                        item.ProductId,
-                        item.UnitPrice,
-                        item.Quantity
-                    })
-                });
+                    await transaction.RollbackAsync();
+                    _logger.LogError(exception, "Unable to create order and invoice for user {UserId}.", userId);
+                    return StatusCode(500, new { message = "An error occurred while processing your order." });
+                }
             }
-            catch (Exception)
+
+            var emailResult = await _orderConfirmationEmailService.SendAsync(confirmationEmail!);
+            return Ok(new
             {
-                await transaction.RollbackAsync();
-                return StatusCode(500, new { message = "An error occurred while processing your order." });
+                orderId = createdOrder!.OrderId,
+                invoiceId = createdInvoice!.InvoiceId,
+                invoiceNumber = createdInvoice.InvoiceNumber,
+                invoiceUrl = $"/api/Invoices/generate/{createdOrder.OrderId}",
+                emailSent = emailResult.Sent,
+                emailError = emailResult.ErrorMessage,
+                transaction = new
+                {
+                    createdPaymentTransaction!.TransactionId,
+                    createdPaymentTransaction.PaymentProvider,
+                    createdPaymentTransaction.TransactionReference,
+                    createdPaymentTransaction.Amount,
+                    createdPaymentTransaction.Status,
+                    createdPaymentTransaction.ProcessedAt,
+                    createdPaymentTransaction.VendorName,
+                    createdPaymentTransaction.EmiTenure,
+                    createdPaymentTransaction.EmiAmount,
+                    createdPaymentTransaction.EmiDateOn
+                },
+                message = "Order placed successfully.",
+                orderItems = createdOrder.OrderItems.Select(item => new
+                {
+                    item.OrderItemId,
+                    item.ProductId,
+                    item.UnitPrice,
+                    item.Quantity
+                })
+            });
+        }
+
+        private string? GetEmailImageUrl(string? imageUrl)
+        {
+            if (string.IsNullOrWhiteSpace(imageUrl))
+            {
+                return null;
             }
+
+            if (Uri.TryCreate(imageUrl, UriKind.Absolute, out var absoluteUri))
+            {
+                return absoluteUri.Scheme == Uri.UriSchemeHttp || absoluteUri.Scheme == Uri.UriSchemeHttps
+                    ? absoluteUri.AbsoluteUri
+                    : null;
+            }
+
+            var baseUri = new Uri($"{Request.Scheme}://{Request.Host}/");
+            return new Uri(baseUri, imageUrl.TrimStart('~', '/')).AbsoluteUri;
         }
 
         private async Task<List<CartItem>> GetCartItemsAsync(int userId, List<int>? cartItemIds)
@@ -569,39 +622,39 @@ public async Task<IActionResult> RateOrder(int id, [FromBody] RateOrderRequest r
         }
     }
 
-   public class CreateOrderRequest
-{
-    public string ShippingAddress { get; set; } = string.Empty;
-       public string PaymentProvider { get; set; } = "Cash on Delivery";
-    public string? VendorName { get; set; }
-    public int? EmiTenure { get; set; }
-    public decimal? EmiAmount { get; set; }
-    public DateTime? EmiDateOn { get; set; }
-    public List<int>? CartItemIds { get; set; }
+    public class CreateOrderRequest
+    {
+        public string ShippingAddress { get; set; } = string.Empty;
+        public string PaymentProvider { get; set; } = "Cash on Delivery";
+        public string? VendorName { get; set; }
+        public int? EmiTenure { get; set; }
+        public decimal? EmiAmount { get; set; }
+        public DateTime? EmiDateOn { get; set; }
+        public List<int>? CartItemIds { get; set; }
     }
 
-public class CreateRazorpayOrderRequest
-{
-    public List<int>? CartItemIds { get; set; }
-}
+    public class CreateRazorpayOrderRequest
+    {
+        public List<int>? CartItemIds { get; set; }
+    }
 
-public class CompleteRazorpayOrderRequest : CreateRazorpayOrderRequest
-{
-    public string ShippingAddress { get; set; } = string.Empty;
-    public string RazorpayOrderId { get; set; } = string.Empty;
-    public string RazorpayPaymentId { get; set; } = string.Empty;
-    public string RazorpaySignature { get; set; } = string.Empty;
-}
+    public class CompleteRazorpayOrderRequest : CreateRazorpayOrderRequest
+    {
+        public string ShippingAddress { get; set; } = string.Empty;
+        public string RazorpayOrderId { get; set; } = string.Empty;
+        public string RazorpayPaymentId { get; set; } = string.Empty;
+        public string RazorpaySignature { get; set; } = string.Empty;
+    }
 
     public class UpdateStatusRequest
-{
-    [JsonPropertyName("orderStatus")]
-    public string OrderStatus { get; set; } = string.Empty;
-}
+    {
+        [JsonPropertyName("orderStatus")]
+        public string OrderStatus { get; set; } = string.Empty;
+    }
 
-public class RateOrderRequest
-{
-    [JsonPropertyName("rating")]
-    public int Rating { get; set; }
-}
+    public class RateOrderRequest
+    {
+        [JsonPropertyName("rating")]
+        public int Rating { get; set; }
+    }
 }
